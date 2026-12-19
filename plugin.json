@@ -1,0 +1,28 @@
+{
+  "id": "official.acp-antigravity",
+  "name": "ACP 适配器 · Antigravity",
+  "version": "1.0.0",
+  "publisher": "Vantaloom",
+  "official": true,
+  "defaultEnabled": true,
+  "category": "expert",
+  "summary": "Google Antigravity 独立 ACP 适配器（支持三档子代理槽位与原生工具同化）",
+  "description": "Google Antigravity 独立 ACP 适配器（支持三档子代理槽位与原生工具同化）",
+  "hue": 262,
+  "hasSettings": true,
+  "routes": [],
+  "provides": [
+    "acp.adapter.antigravity"
+  ],
+  "optionalInject": [
+    "web.search"
+  ],
+  "permissions": [
+    "process",
+    "filesystem",
+    "network"
+  ],
+  "frontend": {
+    "entry": "web/index.mjs"
+  }
+}
