@@ -1,13 +1,19 @@
 {
   "id": "official.acp-antigravity",
-  "name": "ACP 适配器 · Antigravity",
-  "version": "1.0.0",
+  "name": "Google Antigravity",
+  "version": "1.0.1",
+  "api": "1.0",
   "publisher": "Vantaloom",
   "official": true,
-  "defaultEnabled": true,
   "category": "expert",
-  "summary": "Google Antigravity 独立 ACP 适配器（支持三档子代理槽位与原生工具同化）",
-  "description": "Google Antigravity 独立 ACP 适配器（支持三档子代理槽位与原生工具同化）",
+  "summary": "在工作台里使用 Google Antigravity",
+  "description": "把本机的 Antigravity 接进工作台。子代理分三档，可以分别选模型。已有的 Antigravity 会话可以导入后接着聊。",
+  "permissions": [
+    "process",
+    "filesystem",
+    "network"
+  ],
+  "defaultEnabled": true,
   "hue": 262,
   "hasSettings": true,
   "routes": [],
@@ -16,11 +22,6 @@
   ],
   "optionalInject": [
     "web.search"
-  ],
-  "permissions": [
-    "process",
-    "filesystem",
-    "network"
   ],
   "frontend": {
     "entry": "web/index.mjs"
