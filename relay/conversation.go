@@ -37,6 +37,9 @@ type conversation struct {
 	foldCost   uint64      // the size of the summary request agy is about to report as the context's
 	limit      int         // the window an error of this turn named (context_limit.go)
 
+	countsTokens bool // the model service reports token counts
+	answerBroke  bool // the latest answer broke off (broken_answer.go)
+
 	logMu     sync.Mutex // one reader at a time, and what it finds goes out in order
 	logRoot   string     // the brain folder agy keeps it under, "" until it wrote something
 	logOffset int64
@@ -280,6 +283,7 @@ func (r *Relay) catchUp(c *conversation) {
 	defer c.logMu.Unlock()
 	for _, row := range r.newRows(c) {
 		c.noteStep(row.StepIndex)
+		c.noteAnswer(row)
 		switch row.Type {
 		case "CHECKPOINT":
 			r.compacted(c, r.wholeRow(c, row))

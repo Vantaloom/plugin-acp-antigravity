@@ -55,21 +55,26 @@ func TestE2EShowsRetriesWhileTheServiceIsAway(t *testing.T) {
 // What a model service does wrong in the middle of a round: agy retries what can be retried, says what went wrong
 // otherwise, and the next round goes on from the work already done either way.
 func TestE2EModelServiceFaults(t *testing.T) {
+	gatewayCut := fakeReply{text: "half an answer", broken: "stream_interrupted: upstream SSE stream disconnected mid-output: unexpected EOF"}
 	for name, c := range map[string]struct {
 		faults []fakeReply
 		want   string // what the user reads; "" = the round comes through
 	}{
-		"cut once":     {faults: []fakeReply{{text: "half an answer", cut: true}}},
-		"429 once":     {faults: []fakeReply{{status: 429}}},
-		"503 twice":    {faults: []fakeReply{{status: 503}, {status: 503}}},
-		"empty answer": {faults: []fakeReply{{}}},
-		"always 529":   {faults: slices.Repeat([]fakeReply{{status: 529}}, 60), want: "scripted failure 529"},
-		"400":          {faults: []fakeReply{{status: 400}}, want: "scripted failure 400"},
+		"cut once":           {faults: []fakeReply{{text: "half an answer", cut: true}}},
+		"429 once":           {faults: []fakeReply{{status: 429}}},
+		"gateway cut":        {faults: slices.Repeat([]fakeReply{gatewayCut}, 2)},
+		"always gateway cut": {faults: slices.Repeat([]fakeReply{gatewayCut}, 12), want: "回复没有收完"},
+		"503 twice":          {faults: []fakeReply{{status: 503}, {status: 503}}},
+		"empty answer":       {faults: []fakeReply{{}}},
+		"always 529":         {faults: slices.Repeat([]fakeReply{{status: 529}}, 60), want: "scripted failure 529"},
+		"400":                {faults: []fakeReply{{status: 400}}, want: "scripted failure 400"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := startAgy(t, agyConfig{compactAt: 50000})
-			e.model.script(append(e.reads(3), c.faults...)...)
+			e.round("r0", "first question OMEGA")
+			steps := e.reads(4)
+			e.model.script(append(append(steps[:3:3], c.faults...), steps[3])...)
 			start := time.Now()
 			res, err := e.prompt("r1", "read every part ALPHA")
 			_, failure, failed := strings.Cut(e.reply(), "⚠ ")
@@ -82,11 +87,21 @@ func TestE2EModelServiceFaults(t *testing.T) {
 					t.Errorf("nothing said that agy tries again after %d\n%s", f.status, e.dump())
 				}
 			}
+			if c.want == "" && !strings.Contains(requestText(e.model.last(t)), "file 4 line 5") {
+				t.Errorf("the round ended before its work was done\n%s", e.dump())
+			}
 			e.model.script()
 			e.round("r2", "go on BETA")
 			got := requestText(e.model.last(t))
 			if !strings.Contains(got, "BETA") || !(strings.Contains(got, "ALPHA") && strings.Contains(got, "file 3 line 5") || strings.Contains(got, summaryMark)) {
 				t.Fatalf("the work before the fault is gone: %s", clip(got, 1500))
+			}
+			if !e.rollback("r1", "r0") {
+				t.Fatal("no way back to before the round")
+			}
+			e.round("r1b", "GAMMA instead")
+			if got := requestText(e.model.last(t)); !strings.Contains(got, "OMEGA") || !strings.Contains(got, "GAMMA") || strings.Contains(got, "ALPHA") {
+				t.Fatalf("after taking the round back: %s", clip(got, 1500))
 			}
 		})
 	}

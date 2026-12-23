@@ -44,6 +44,7 @@ type fakeReply struct {
 	status  int           // non-zero: answer with this HTTP status
 	refusal string        // what it says with it
 	cut     bool          // the connection breaks in the middle of the text
+	broken  string        // after the text, an error event with these words (the gateway's own way to say it)
 	hold    chan struct{} // answer when this closes
 }
 
@@ -175,6 +176,11 @@ func (m *fakeModel) serve(w http.ResponseWriter, r *http.Request) {
 	chunk(map[string]any{"role": "assistant", "content": rep.text}, nil, nil)
 	if rep.cut {
 		panic(http.ErrAbortHandler)
+	}
+	if rep.broken != "" {
+		raw, _ := json.Marshal(map[string]any{"error": map[string]any{"message": rep.broken, "type": "server_error", "code": "server_error"}})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+		return
 	}
 	finish := "stop"
 	if rep.call != nil {

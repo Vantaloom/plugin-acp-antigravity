@@ -66,6 +66,7 @@ type hostTurn struct {
 	last      json.RawMessage // the result of the last steer agy answered after held (the turn's latest outcome)
 	lastAt    uint64          // its line number on agy's output
 	released  bool            // the answer went to the host
+	broken    int             // how often agy was asked to go on after an answer that broke off (broken_answer.go)
 }
 
 func (ip *inboxPull) init() {
@@ -306,6 +307,9 @@ func (r *Relay) takeAndSteer(t *hostTurn, moment string) {
 		log.Printf("[acp-antigravity] inbox take (%s) for %s: %v", moment, t.sessionID, err)
 	}
 	text := strings.TrimSpace(res.Text)
+	if text == "" && moment == "end" && r.afterBrokenAnswer(t) {
+		text = goOnAfterBreak
+	}
 	ip.mu.Lock()
 	t.taking = false
 	refuse := ""
@@ -328,7 +332,9 @@ func (r *Relay) takeAndSteer(t *hostTurn, moment string) {
 	case text == "":
 		r.settle(t)
 	case refuse != "":
-		r.returnTake(t.sessionID, res.TakeID, refuse)
+		if text != goOnAfterBreak {
+			r.returnTake(t.sessionID, res.TakeID, refuse)
+		}
 		r.settle(t)
 	default:
 		r.steer(t, text, res.TakeID)
@@ -354,7 +360,9 @@ func (r *Relay) steer(t *hostTurn, text, takeID string) {
 		// agy refused it (waiting on the user, being cancelled) or never got it: the host shows it unread again and
 		// hands it to the next turn — never read in the workbench while agy did not see it.
 		log.Printf("[acp-antigravity] steer %s with the inbox: %v", t.sessionID, err)
-		r.returnTake(t.sessionID, takeID, "session/prompt: "+err.Error())
+		if text != goOnAfterBreak {
+			r.returnTake(t.sessionID, takeID, "session/prompt: "+err.Error())
+		}
 	}
 	r.settle(t)
 }
