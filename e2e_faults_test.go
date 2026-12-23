@@ -1,0 +1,93 @@
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"vantaloom.dev/sdk/go/acp"
+)
+
+func (e *agyTest) reply() string {
+	var b strings.Builder
+	for _, u := range e.all(func(u map[string]any) bool { return u["sessionUpdate"] == "agent_message_chunk" }) {
+		c, _ := u["content"].(map[string]any)
+		s, _ := c["text"].(string)
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+func retried(status int) func(map[string]any) bool {
+	return func(u map[string]any) bool {
+		return u["sessionUpdate"] == "api_retry" && meta(u)["httpStatus"] == float64(status)
+	}
+}
+
+// A model service that stays away: agy goes on trying for minutes. The user sees each attempt while it does, and can
+// stop it.
+func TestE2EShowsRetriesWhileTheServiceIsAway(t *testing.T) {
+	t.Parallel()
+	e := startAgy(t, agyConfig{})
+	e.round("r1", "ALPHA")
+	e.model.fail(&fakeReply{status: 503})
+	stopped := make(chan acp.SessionPromptResult, 1)
+	go func() { res, _ := e.prompt("r2", "BETA"); stopped <- res }()
+	last := e.wait("the second attempt", func(u map[string]any) bool { return retried(503)(u) && meta(u)["attempt"] == float64(2) })
+	if c, _ := last["content"].(map[string]any); !strings.Contains(c["text"].(string), "scripted failure 503") {
+		t.Errorf("the retry reads %v", last)
+	}
+	_ = e.peer.Notify(acp.MethodSessionCancel, acp.SessionCancelParams{SessionID: e.session})
+	if res := <-stopped; res.StopReason != "cancelled" {
+		t.Errorf("stopped as %q", res.StopReason)
+	}
+	e.model.fail(nil)
+	if !e.rollback("r2", "r1") {
+		t.Fatal("no way back to before the round without an answer")
+	}
+	e.round("r2b", "GAMMA")
+	if got := requestText(e.model.last(t)); !strings.Contains(got, "ALPHA") || strings.Contains(got, "BETA") {
+		t.Fatalf("after going back: %s", clip(got, 1500))
+	}
+}
+
+// What a model service does wrong in the middle of a round: agy retries what can be retried, says what went wrong
+// otherwise, and the next round goes on from the work already done either way.
+func TestE2EModelServiceFaults(t *testing.T) {
+	for name, c := range map[string]struct {
+		faults []fakeReply
+		want   string // what the user reads; "" = the round comes through
+	}{
+		"cut once":     {faults: []fakeReply{{text: "half an answer", cut: true}}},
+		"429 once":     {faults: []fakeReply{{status: 429}}},
+		"503 twice":    {faults: []fakeReply{{status: 503}, {status: 503}}},
+		"empty answer": {faults: []fakeReply{{}}},
+		"always 529":   {faults: slices.Repeat([]fakeReply{{status: 529}}, 60), want: "scripted failure 529"},
+		"400":          {faults: []fakeReply{{status: 400}}, want: "scripted failure 400"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := startAgy(t, agyConfig{compactAt: 50000})
+			e.model.script(append(e.reads(3), c.faults...)...)
+			start := time.Now()
+			res, err := e.prompt("r1", "read every part ALPHA")
+			_, failure, failed := strings.Cut(e.reply(), "⚠ ")
+			t.Logf("%s %v %q after %d requests, %.1fs", res.StopReason, err, clip(failure, 300), e.model.count(), time.Since(start).Seconds())
+			if failed != (c.want != "") || !strings.Contains(e.reply(), c.want) {
+				t.Fatalf("want %q\n%s", c.want, e.dump())
+			}
+			for _, f := range c.faults {
+				if (f.status == 429 || f.status == 503) && len(e.all(retried(f.status))) == 0 {
+					t.Errorf("nothing said that agy tries again after %d\n%s", f.status, e.dump())
+				}
+			}
+			e.model.script()
+			e.round("r2", "go on BETA")
+			got := requestText(e.model.last(t))
+			if !strings.Contains(got, "BETA") || !(strings.Contains(got, "ALPHA") && strings.Contains(got, "file 3 line 5") || strings.Contains(got, summaryMark)) {
+				t.Fatalf("the work before the fault is gone: %s", clip(got, 1500))
+			}
+		})
+	}
+}

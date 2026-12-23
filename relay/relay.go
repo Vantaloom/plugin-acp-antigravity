@@ -15,6 +15,7 @@
 //     steers what came into agy's running turn with a second `session/prompt` (inbox_steer.go, L83).
 //   - agy compacts a conversation without telling the client; the relay reports it with the summary, and runs the host's
 //     session/compact as agy's own /compact (compaction.go).
+//   - agy tries failed model requests again without a word; the relay shows it (request_retries.go).
 //   - a retry or a rollback goes back inside agy, by a fork of its session (rollback.go), and an agy that exited is
 //     started again on the sessions it had (agy_process.go).
 package relay
@@ -30,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"vantaloom.dev/sdk/go/acp"
 )
@@ -90,6 +92,7 @@ type Relay struct {
 	inbox inboxPull
 	// agyLines numbers agy's output lines (which of two answers came later).
 	agyLines atomic.Uint64
+	lastLine atomic.Int64 // when agy last wrote one, Unix ms (request_retries.go)
 }
 
 func New(out io.Writer, brainRoots []string) *Relay {
@@ -113,6 +116,7 @@ func (r *Relay) Pump(ctx context.Context, agyOut io.Reader) {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			r.agyLines.Add(1)
+			r.lastLine.Store(time.Now().UnixMilli())
 			r.forward(ctx, line)
 		}
 		if err != nil {

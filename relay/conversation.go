@@ -260,8 +260,9 @@ func (r *Relay) newRows(c *conversation) []transcript.LogRow {
 	return rows
 }
 
-// catchUp passes on what agy says only in its transcript: that it compacted, and that a sub-agent failed. forward calls
-// it before the first line that follows such a step, so the host gets everything in the order it happened.
+// catchUp passes on what agy says only in its transcript: that it compacted, that a model request failed and is tried
+// again, and that a sub-agent failed. forward calls it before the first line that follows such a step, so the host gets
+// everything in the order it happened.
 func (r *Relay) catchUp(c *conversation) {
 	c.logMu.Lock()
 	defer c.logMu.Unlock()
@@ -272,6 +273,10 @@ func (r *Relay) catchUp(c *conversation) {
 			r.compacted(c, r.wholeRow(c, row))
 		case "SYSTEM_MESSAGE":
 			r.noteSubagentFailure(row.Content)
+		case "ERROR_MESSAGE":
+			if update := retryUpdate(row); update != nil {
+				r.emitUpdate(c.session(), update)
+			}
 		}
 	}
 }

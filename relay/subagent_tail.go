@@ -266,6 +266,12 @@ func (st *subagentStream) step(row transcript.LogRow) {
 		return
 	case "CHECKPOINT":
 		return // it compacted its own conversation and goes on
+	case "ERROR_MESSAGE":
+		if update := retryUpdate(row); update != nil {
+			update["_meta"] = st.meta(update["_meta"].(map[string]any))
+			st.r.emitUpdate(st.sessionID, update)
+		}
+		return
 	case "PLANNER_RESPONSE":
 		st.ended = false
 		row = wholeRow(st.path, row)

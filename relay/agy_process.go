@@ -258,6 +258,7 @@ func (r *Relay) noteHostRequest(f *rpcFrame) {
 		_ = json.Unmarshal(f.Params, &p)
 		r.catchUp(c)
 		c.beginRound(p.Meta.RoundID)
+		go r.readWhileQuiet(c, idKey(f.ID))
 	case acp.MethodSessionSetMode, acp.MethodSessionSetConfig, methodSessionSetModel:
 		c.noteSetting(f.Method, f.Params)
 	}
