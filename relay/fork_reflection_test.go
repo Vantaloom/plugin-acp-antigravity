@@ -23,6 +23,7 @@ const (
 // reflHarness: host <-> relay <-> fake agy, over pipes, with a brain root in a temp folder.
 type reflHarness struct {
 	t        *testing.T
+	relay    *Relay
 	root     string // .../antigravity/brain
 	hostIn   *io.PipeWriter
 	hostOut  *bufio.Scanner
@@ -50,7 +51,7 @@ func newReflHarness(t *testing.T) *reflHarness {
 	r := New(hostOutW, []string{root})
 	go r.PumpHost(hostInR, agyInW)
 	go r.Pump(ctx, agyOutR)
-	h := &reflHarness{t: t, root: root, hostIn: hostInW, agyOut: agyOutW, hostSeen: make(chan map[string]any, 64)}
+	h := &reflHarness{t: t, relay: r, root: root, hostIn: hostInW, agyOut: agyOutW, hostSeen: make(chan map[string]any, 64)}
 	h.hostOut = bufio.NewScanner(hostOutR)
 	h.hostOut.Buffer(make([]byte, 1<<20), 1<<24)
 	h.agyIn = bufio.NewScanner(agyInR)

@@ -71,3 +71,24 @@ func TestLowerModelWindow(t *testing.T) {
 		t.Fatal("a model that is not in the list was changed")
 	}
 }
+
+// The window shown is the model's own when agy was told a larger one.
+func TestTheRealWindowIsShown(t *testing.T) {
+	h := newReflHarness(t)
+	h.relay.smallWindows = map[string]uint64{"small": 60000}
+	h.setup(true, []string{"default"})
+	shown := func(size int) any {
+		h.fromAgyUpdate(map[string]any{"sessionUpdate": "usage_update", "used": 9000, "size": size})
+		return h.hostReads()["params"].(map[string]any)["update"].(map[string]any)["size"]
+	}
+	if got := shown(128000); got != float64(128000) {
+		t.Fatalf("a model whose window agy knows: %v", got)
+	}
+	h.relay.conv.get(mainConv).noteSetting("session/set_config_option", json.RawMessage(`{"configId":"model","value":"small"}`))
+	if got := shown(128000); got != float64(60000) {
+		t.Fatalf("the smaller model: %v", got)
+	}
+	if got := shown(40000); got != float64(40000) {
+		t.Fatalf("agy found out that it is even smaller: %v", got)
+	}
+}

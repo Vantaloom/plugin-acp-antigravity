@@ -94,6 +94,21 @@ func compactAtFor(req *acphostv1.PrepareLaunchRequest) int {
 	return 0
 }
 
+// smallWindows: the conversation's models whose window the gateway's list does not tell agy, under every id agy may give
+// them (the gateway names a model without its channel when only one has it).
+func smallWindows(req *acphostv1.PrepareLaunchRequest) map[string]uint64 {
+	out := map[string]uint64{}
+	for _, m := range req.GetConversationModels() {
+		if window := m.GetContextWindow(); window > 0 && window < gatewaySmallestWindow {
+			out[m.GetId()] = window
+			if _, model, ok := strings.Cut(m.GetId(), "::"); ok {
+				out[model] = window
+			}
+		}
+	}
+	return out
+}
+
 func customizeAntigravityLaunch(resolveHome func() (string, error)) func(context.Context, *acphostv1.PrepareLaunchRequest, *adapterkit.LaunchDraft) error {
 	return func(_ context.Context, req *acphostv1.PrepareLaunchRequest, draft *adapterkit.LaunchDraft) error {
 		draft.ErrorReplyMarker = "⚠ "
@@ -265,6 +280,10 @@ func customizeAntigravityLaunch(resolveHome func() (string, error)) func(context
 			applyAgySubagentTiers(req, draft)
 			if at := compactAtFor(req); at > 0 {
 				draft.Env = append(draft.Env, fmt.Sprintf("%s=%d", relay.EnvCompactAt, at))
+			}
+			if small := smallWindows(req); len(small) > 0 {
+				raw, _ := json.Marshal(small)
+				draft.Env = append(draft.Env, relay.EnvSmallWindows+"="+string(raw))
 			}
 			modelsBlock["listSource"] = listSrc
 		}

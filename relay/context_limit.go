@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,8 @@ const (
 	// EnvCompactAt: the size at which agy compacts. By itself it does so 40,000 tokens before the window's end, which
 	// leaves a small window next to nothing.
 	EnvCompactAt = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+	// EnvSmallWindows: model id -> window (JSON), for the models whose window is smaller than agy was told.
+	EnvSmallWindows = "VTL_AGY_SMALL_WINDOWS"
 )
 
 // CompactAt is where a conversation is compacted in a window too small for agy's own reserve. The rest is for the
@@ -56,6 +59,33 @@ func namedLimit(text string) int {
 		}
 	}
 	return 0
+}
+
+// withRealWindow puts the model's own window into a usage_update that has the one agy was told.
+func (r *Relay) withRealWindow(line []byte) []byte {
+	if len(r.smallWindows) == 0 || !bytes.Contains(line, []byte(`"usage_update"`)) {
+		return line
+	}
+	msg, ok := decodeMessage(line)
+	if !ok {
+		return line
+	}
+	params, _ := msg["params"].(map[string]any)
+	update, _ := params["update"].(map[string]any)
+	sessionID, _ := params["sessionId"].(string)
+	c := r.conv.get(sessionID)
+	if c == nil || update["sessionUpdate"] != "usage_update" {
+		return line
+	}
+	c.mu.Lock()
+	window := r.smallWindows[c.model]
+	c.mu.Unlock()
+	told, _ := update["size"].(json.Number)
+	if size, err := told.Int64(); window == 0 || err != nil || uint64(size) <= window {
+		return line
+	}
+	update["size"] = window
+	return encodeMessage(msg, line)
 }
 
 // learnLimit writes the window the turn ran into where agy reads it, for the next start.

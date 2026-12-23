@@ -54,6 +54,11 @@ func Serve(ctx context.Context, opts Options) error {
 		geminiDir, _ := DataDirs(home, opts.Args)
 		r.modelConfig = filepath.Join(geminiDir, "config", "config.json")
 	}
+	if raw := os.Getenv(EnvSmallWindows); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &r.smallWindows); err != nil {
+			return fmt.Errorf("%s: %w", EnvSmallWindows, err)
+		}
+	}
 	r.startAgy = func(ctx context.Context) (*agyProcess, error) {
 		if at := r.compactAt.Load(); at > 0 {
 			return startProcess(ctx, opts, fmt.Sprintf("%s=%d", EnvCompactAt, at))
@@ -97,6 +102,7 @@ type Relay struct {
 	inflight   map[string]hostRequest // host request id -> what agy still has to answer
 
 	// A model whose window is smaller than agy was told (context_limit.go).
+	smallWindows map[string]uint64
 	modelConfig string       // agy's model list, "" when agy runs on the user's own files
 	compactAt   atomic.Int64 // the size at which the next agy compacts, 0 = where agy does by itself
 	outdated    atomic.Bool  // agy has to start again before it goes on
@@ -177,7 +183,7 @@ func (r *Relay) forward(ctx context.Context, line []byte) {
 	}
 	if !bytes.Contains(line, []byte(`"toolCallId"`)) {
 		if r.noteUpdate(line) {
-			r.write(line)
+			r.write(r.withRealWindow(line))
 		}
 		return
 	}

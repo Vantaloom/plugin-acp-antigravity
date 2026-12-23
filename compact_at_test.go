@@ -15,3 +15,13 @@ func TestCompactAtFor(t *testing.T) {
 		}
 	}
 }
+
+// Those windows are also what the user sees, whichever id agy has for the model.
+func TestSmallWindows(t *testing.T) {
+	got := smallWindows(&acphostv1.PrepareLaunchRequest{ConversationModels: []*acphostv1.SubagentModelInfo{
+		{Id: "a::small", ContextWindow: 64000}, {Id: "a::large", ContextWindow: 200000}, {Id: "a::unknown"},
+	}})
+	if len(got) != 2 || got["a::small"] != 64000 || got["small"] != 64000 {
+		t.Fatalf("got %v", got)
+	}
+}
