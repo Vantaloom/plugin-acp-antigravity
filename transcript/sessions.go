@@ -208,14 +208,18 @@ func ImportAntigravityTranscript(srcPath string) (title string, cwd string, roun
 				cur.Items = append(cur.Items, &acphostv1.CanonicalTurnItem{Kind: "thought", Text: th, AtUnixMs: at})
 			}
 			for idx, tc := range row.ToolCalls {
-				argsJSON, mErr := json.Marshal(DecodeToolArgs(tc.Args))
+				name, args := tc.Name, DecodeToolArgs(tc.Args)
+				if tool, toolArgs, ok := MCPCall(args); ok && name == MCPCallTool {
+					name, args = tool, toolArgs
+				}
+				argsJSON, mErr := json.Marshal(args)
 				if mErr != nil {
 					argsJSON = []byte("{}")
 				}
 				item := &acphostv1.CanonicalTurnItem{
 					Kind:          "tool",
 					CallId:        fmt.Sprintf("agy-tc-%d-%d", row.StepIndex, idx),
-					ToolName:      tc.Name,
+					ToolName:      name,
 					ArgumentsJson: string(argsJSON),
 					AtUnixMs:      at,
 				}
