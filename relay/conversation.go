@@ -25,6 +25,7 @@ type conversation struct {
 	cwd       string
 	newParams json.RawMessage // what the host opened it with: a fork or a resume gets the same
 	modes     []string
+	model     string
 	settings  []hostSetting // the mode, model and options the host set since, for an agy that was started again
 
 	rounds   []roundStart
@@ -34,6 +35,7 @@ type conversation struct {
 	canCompact bool        // agy offers /compact here
 	compacting *compaction // a /compact the host asked for is running
 	foldCost   uint64      // the size of the summary request agy is about to report as the context's
+	limit      int         // the window an error of this turn named (context_limit.go)
 
 	logMu     sync.Mutex // one reader at a time, and what it finds goes out in order
 	logRoot   string     // the brain folder agy keeps it under, "" until it wrote something
@@ -138,7 +140,10 @@ func (r *Relay) noteSession(params, result json.RawMessage) {
 	_ = json.Unmarshal(params, &p)
 	var res struct {
 		SessionID string `json:"sessionId"`
-		Modes     struct {
+		Models    struct {
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
+		Modes struct {
 			AvailableModes []struct {
 				ID string `json:"id"`
 			} `json:"availableModes"`
@@ -149,7 +154,7 @@ func (r *Relay) noteSession(params, result json.RawMessage) {
 	if id == "" {
 		return
 	}
-	c := &conversation{hostID: id, agyID: id, cwd: p.Cwd, newParams: params, lastStep: -1}
+	c := &conversation{hostID: id, agyID: id, cwd: p.Cwd, newParams: params, lastStep: -1, model: res.Models.CurrentModelID}
 	for _, m := range res.Modes.AvailableModes {
 		if mode := strings.TrimSpace(m.ID); mode != "" {
 			c.modes = append(c.modes, mode)
@@ -183,11 +188,18 @@ func (c *conversation) openParams(agyID string) map[string]any {
 func (c *conversation) noteSetting(method string, params json.RawMessage) {
 	var p struct {
 		ConfigID string `json:"configId"`
+		ModelID  string `json:"modelId"`
+		Value    any    `json:"value"`
 	}
 	_ = json.Unmarshal(params, &p)
 	s := hostSetting{key: method + "|" + p.ConfigID, method: method, params: params}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if model, _ := p.Value.(string); p.ConfigID == "model" && model != "" {
+		c.model = model
+	} else if p.ModelID != "" {
+		c.model = p.ModelID
+	}
 	c.settings = append(slices.DeleteFunc(c.settings, func(old hostSetting) bool { return old.key == s.key }), s)
 }
 

@@ -91,3 +91,48 @@ func TestE2EModelServiceFaults(t *testing.T) {
 		})
 	}
 }
+
+// A model that takes less than agy was told: the round that runs into it says so, the next message goes on with the
+// work done so far, and from then on agy compacts in time.
+func TestE2EWindowSmallerThanAgyKnows(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { t.Parallel(); runsIntoTheWindow(t, agyConfig{window: 60000}) })
+	t.Run("gateway", func(t *testing.T) { t.Parallel(); runsIntoTheWindow(t, agyConfig{window: 60000, listSource: true}) })
+}
+
+func runsIntoTheWindow(t *testing.T, cfg agyConfig) {
+	e := startAgy(t, cfg)
+	e.model.script(e.reads(16)...)
+	if _, err := e.prompt("r1", "read every part ALPHA"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.reply(); !strings.Contains(got, "maximum context length is 60000") || !strings.Contains(got, "再发一条消息") {
+		t.Fatalf("the round that ran into the limit reads %s", clip(got, 1500))
+	}
+	before := e.model.count()
+	e.round("r2", "go on BETA")
+	folds := e.all(func(u map[string]any) bool {
+		return u["sessionUpdate"] == "context_compaction" && u["status"] == "completed"
+	})
+	if len(folds) == 0 {
+		t.Fatalf("no compaction after the limit was known\n%s", e.dump())
+	}
+	for _, f := range folds {
+		if s, _ := meta(f)["summary"].(string); !strings.Contains(s, summaryMark) {
+			t.Errorf("a compaction without its summary: %v", f)
+		}
+	}
+	e.round("r3", "and then GAMMA")
+	e.model.mu.Lock()
+	defer e.model.mu.Unlock()
+	largest := 0
+	for _, req := range e.model.requests[before:] {
+		largest = max(largest, requestTokens(req))
+	}
+	t.Logf("%d compactions; the largest of %d requests after the limit was known: %d tokens", len(folds), len(e.model.requests)-before, largest)
+	if last := requestText(e.model.requests[len(e.model.requests)-1]); !strings.Contains(last, "GAMMA") || !strings.Contains(last, summaryMark) {
+		t.Fatalf("the last request: %s", clip(last, 1500))
+	}
+	if largest > 60000 {
+		t.Fatalf("a request of %d tokens went out", largest)
+	}
+}

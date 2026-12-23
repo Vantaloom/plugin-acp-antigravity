@@ -34,13 +34,13 @@ type agyProcess struct {
 }
 
 // startProcess runs agy with pipes for the relay.
-func startProcess(ctx context.Context, opts Options) (*agyProcess, error) {
+func startProcess(ctx context.Context, opts Options, env ...string) (*agyProcess, error) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	mp, err := proc.Start(ctx, proc.Spec{
 		Path:   opts.AgyPath,
 		Args:   opts.Args,
-		Env:    os.Environ(),
+		Env:    append(os.Environ(), env...),
 		Stdin:  inR,
 		Stdout: outW,
 		Stderr: os.Stderr,
@@ -183,6 +183,7 @@ func (r *Relay) isDown() bool {
 func (r *Relay) reviveAgy() error {
 	r.reviveMu.Lock()
 	defer r.reviveMu.Unlock()
+	r.endOutdated()
 	if !r.isDown() {
 		return nil
 	}
@@ -305,6 +306,7 @@ func (r *Relay) noteReply(line []byte) {
 	_ = json.Unmarshal(f.Result, &res)
 	cancelled := res.StopReason == "cancelled"
 	r.catchUp(c)
+	r.learnLimit(c)
 	r.finishSubagents(q.sessionID, cancelled)
 	if cancelled {
 		r.stopLostTasks(q.sessionID)

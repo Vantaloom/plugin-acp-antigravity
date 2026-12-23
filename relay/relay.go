@@ -16,6 +16,7 @@
 //   - agy compacts a conversation without telling the client; the relay reports it with the summary, and runs the host's
 //     session/compact as agy's own /compact (compaction.go).
 //   - agy tries failed model requests again without a word; the relay shows it (request_retries.go).
+//   - agy that ran into a window smaller than it knew is started again with the right one (context_limit.go).
 //   - a retry or a rollback goes back inside agy, by a fork of its session (rollback.go), and an agy that exited is
 //     started again on the sessions it had (agy_process.go).
 package relay
@@ -25,8 +26,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -47,7 +50,16 @@ func Serve(ctx context.Context, opts Options) error {
 	home, _ := os.UserHomeDir()
 	r := New(os.Stdout, BrainRoots(home, opts.Args))
 	r.userHome = flagValue(opts.Args, "--gemini-dir", "--gemini_dir") == ""
-	r.startAgy = func(ctx context.Context) (*agyProcess, error) { return startProcess(ctx, opts) }
+	if !r.userHome {
+		geminiDir, _ := DataDirs(home, opts.Args)
+		r.modelConfig = filepath.Join(geminiDir, "config", "config.json")
+	}
+	r.startAgy = func(ctx context.Context) (*agyProcess, error) {
+		if at := r.compactAt.Load(); at > 0 {
+			return startProcess(ctx, opts, fmt.Sprintf("%s=%d", EnvCompactAt, at))
+		}
+		return startProcess(ctx, opts)
+	}
 	return r.run(ctx, os.Stdin)
 }
 
@@ -83,6 +95,11 @@ type Relay struct {
 	initParams json.RawMessage // what the host initialized agy with
 	inflightMu sync.Mutex
 	inflight   map[string]hostRequest // host request id -> what agy still has to answer
+
+	// A model whose window is smaller than agy was told (context_limit.go).
+	modelConfig string       // agy's model list, "" when agy runs on the user's own files
+	compactAt   atomic.Int64 // the size at which the next agy compacts, 0 = where agy does by itself
+	outdated    atomic.Bool  // agy has to start again before it goes on
 
 	// forkPoints: agy's session/fork takes a message to end at (rollback.go; under refl.mu).
 	forkPointsKnown, forkPoints bool
@@ -258,6 +275,11 @@ func (r *Relay) noteUpdate(line []byte) bool {
 		c.mu.Unlock()
 		return true
 	case "agent_message_chunk", "agent_thought_chunk":
+		if limit := namedLimit(u.Content.Text); limit > 0 {
+			c.mu.Lock()
+			c.limit = limit
+			c.mu.Unlock()
+		}
 		if step, ok := messageStep(u.MessageID); ok && c.isNewStep(step) {
 			r.catchUp(c)
 			c.noteStep(step)

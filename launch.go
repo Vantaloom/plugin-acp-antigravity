@@ -80,6 +80,20 @@ func conversationModelSet(req *acphostv1.PrepareLaunchRequest) map[string]bool {
 	return out
 }
 
+// gatewaySmallestWindow: the gateway's model list for agy never tells a smaller window than this.
+const gatewaySmallestWindow = 128000
+
+// compactAtFor is where agy has to compact a conversation on a model with a smaller window than the gateway's list
+// tells, 0 = where agy does by itself.
+func compactAtFor(req *acphostv1.PrepareLaunchRequest) int {
+	for _, m := range req.GetConversationModels() {
+		if window := m.GetContextWindow(); m.GetId() == req.GetModelId() && window > 0 && window < gatewaySmallestWindow {
+			return relay.CompactAt(int(window))
+		}
+	}
+	return 0
+}
+
 func customizeAntigravityLaunch(resolveHome func() (string, error)) func(context.Context, *acphostv1.PrepareLaunchRequest, *adapterkit.LaunchDraft) error {
 	return func(_ context.Context, req *acphostv1.PrepareLaunchRequest, draft *adapterkit.LaunchDraft) error {
 		draft.ErrorReplyMarker = "⚠ "
@@ -249,6 +263,9 @@ func customizeAntigravityLaunch(resolveHome func() (string, error)) func(context
 				draft.ConversationModelsBaked = true
 			}
 			applyAgySubagentTiers(req, draft)
+			if at := compactAtFor(req); at > 0 {
+				draft.Env = append(draft.Env, fmt.Sprintf("%s=%d", relay.EnvCompactAt, at))
+			}
 			modelsBlock["listSource"] = listSrc
 		}
 
