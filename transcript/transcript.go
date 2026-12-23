@@ -89,6 +89,12 @@ type LogRow struct {
 	Thinking  string `json:"thinking"`
 	Content   string `json:"content"`
 	Error     string `json:"error"`
+	// What the model was sent and gave back for this step, as the endpoint measured it (input without the cached part).
+	InputTokens     uint64 `json:"input_tokens"`
+	CacheReadTokens uint64 `json:"cache_read_tokens"`
+	OutputTokens    uint64 `json:"output_tokens"`
+	// TruncatedFields: the fields this file only has in part; transcript_full.jsonl next to it has the whole row.
+	TruncatedFields []string `json:"truncated_fields"`
 	// Media: images the user attached (USER_INPUT) or a tool returned; only whether there are any is read.
 	Media     json.RawMessage `json:"media"`
 	ToolCalls []struct {

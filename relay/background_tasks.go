@@ -290,19 +290,38 @@ func (r *Relay) PumpHost(hostIn io.Reader, agyIn io.Writer) {
 	br := bufio.NewReaderSize(hostIn, 1<<20)
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			r.noteHostLine(line)     // what the danger reflection needs to know (fork_reflection.go)
-			r.noteHostForInbox(line) // the host's prompts, cancels and answers (inbox_steer.go)
-		}
-		if len(line) > 0 && !r.interceptHostAnswer(line) && !r.interceptHostLine(line) && !r.interceptReflectionAsk(line) {
-			if werr := r.writeAgy(line); werr != nil {
-				return
-			}
+		if len(line) > 0 && !r.passToAgy(r.conv.translateIDs(line, true)) {
+			return
 		}
 		if err != nil {
 			return
 		}
 	}
+}
+
+// passToAgy hands agy a line of the host's, unless the relay answers it itself. false: agy's input is gone for good.
+func (r *Relay) passToAgy(line []byte) bool {
+	r.noteHostLine(line)     // what the danger reflection needs to know (fork_reflection.go)
+	r.noteHostForInbox(line) // the host's prompts, cancels and answers (inbox_steer.go)
+	if r.interceptHostAnswer(line) || r.interceptHostLine(line) || r.interceptReflectionAsk(line) {
+		return true
+	}
+	var f rpcFrame
+	if json.Unmarshal(bytes.TrimSpace(line), &f) == nil {
+		if r.interceptCompact(&f) || r.interceptRollback(&f) {
+			return true
+		}
+		if f.Method != "" && len(f.ID) > 0 {
+			if err := r.reviveAgy(); err != nil {
+				r.inbox.stopTurns()
+				r.replyHost(f.ID, nil, &acp.RPCError{Code: acp.CodeInternalError, Message: err.Error()})
+				return true
+			}
+			r.noteHostRequest(&f)
+		}
+	}
+	// A relay that starts agy itself answers what agy did not get when it notices that agy is gone.
+	return r.writeAgy(line) == nil || r.startAgy != nil
 }
 
 // interceptHostLine answers one host line itself when it is a `_vantaloom/tasks/*` request.

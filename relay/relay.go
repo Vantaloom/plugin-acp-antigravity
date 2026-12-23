@@ -1,5 +1,5 @@
 // Package relay sits between Vantaloom's ACP host and agy (`agy acp --stdio`): every message passes through, with
-// three additions agy does not make itself.
+// additions agy does not make itself.
 //
 //   - agy names a tool at the top level of its tool_call updates (`"name": "run_command"`), where no ACP client looks;
 //     the relay copies it into `_meta.toolName` so the host recognises agy's tools (and its sub-agent dispatch).
@@ -13,6 +13,10 @@
 //     relay answers the host's `_vantaloom/tasks/*` from them and ends one in agy's process tree (H8).
 //   - agy does not pull the host's inbox; the relay takes it when a tool call ends and when the turn would end, and
 //     steers what came into agy's running turn with a second `session/prompt` (inbox_steer.go, L83).
+//   - agy compacts a conversation without telling the client; the relay reports it with the summary, and runs the host's
+//     session/compact as agy's own /compact (compaction.go).
+//   - a retry or a rollback goes back inside agy, by a fork of its session (rollback.go), and an agy that exited is
+//     started again on the sessions it had (agy_process.go).
 package relay
 
 import (
@@ -28,7 +32,6 @@ import (
 	"sync/atomic"
 
 	"vantaloom.dev/sdk/go/acp"
-	"vantaloom.dev/sdk/go/proc"
 )
 
 // Options: agy's executable and its arguments (as the adapter would have launched it).
@@ -40,35 +43,10 @@ type Options struct {
 // Serve runs agy with the relay in front of it on this process's stdin / stdout until agy exits or ctx ends.
 func Serve(ctx context.Context, opts Options) error {
 	home, _ := os.UserHomeDir()
-	agyInR, agyInW := io.Pipe()
-	agyOutR, agyOutW := io.Pipe()
-	mp, err := proc.Start(ctx, proc.Spec{
-		Path:   opts.AgyPath,
-		Args:   opts.Args,
-		Env:    os.Environ(),
-		Stdin:  agyInR,
-		Stdout: agyOutW,
-		Stderr: os.Stderr,
-	})
-	if err != nil {
-		return err
-	}
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	r := New(os.Stdout, BrainRoots(home, opts.Args))
-	r.agyPID = mp.PID()
-	go func() {
-		r.PumpHost(os.Stdin, agyInW) // the host's background-task requests are answered here (background_tasks.go)
-		_ = agyInW.Close()
-	}()
-	go func() {
-		<-mp.Done()
-		_ = agyOutW.Close()
-	}()
-	r.Pump(rctx, agyOutR)
-	err = mp.Wait()
-	r.removeLeftovers() // reflection fork files agy held until it exited
-	return err
+	r.userHome = flagValue(opts.Args, "--gemini-dir", "--gemini_dir") == ""
+	r.startAgy = func(ctx context.Context) (*agyProcess, error) { return startProcess(ctx, opts) }
+	return r.run(ctx, os.Stdin)
 }
 
 // Relay forwards agy's output to the host, adding tool names and sub-agent updates.
@@ -77,19 +55,35 @@ type Relay struct {
 	out   io.Writer
 	roots []string
 
-	mu       sync.Mutex
-	watching map[string]bool // dispatch toolCallId -> a watcher runs
-	claimed  map[string]bool // sub-agent conversation ids already tied to a dispatch
+	// userHome: agy runs on the user's own files (official subscription), not in a folder of this launch.
+	userHome bool
+	conv     conversations
 
-	// agyPID: agy's process (its background commands run below it, task_stop.go).
-	agyPID int
+	mu        sync.Mutex
+	subagents map[string]*subagentStream // dispatch toolCallId -> the sub-agent it started
+	claimed   map[string]bool            // sub-agent conversation ids already tied to a dispatch
+	failures  map[string]string          // sub-agent conversation id -> why it failed, as agy told the caller
+
 	// tracks: per session, its background commands read from its transcript (background_tasks.go).
 	tasksMu sync.Mutex
 	tracks  map[string]*taskTrack
 
 	// agyIn: agy's stdin, shared by the host's lines and the relay's own requests (fork_reflection.go).
-	agyMu sync.Mutex
-	agyIn io.Writer
+	agyMu  sync.Mutex
+	agyIn  io.Writer
+	agy    *agyProcess
+	agyPID int  // its background commands run below it (task_stop.go)
+	down   bool // it exited and waits to be started again (agy_process.go)
+
+	startAgy   func(context.Context) (*agyProcess, error) // nil: the relay was given agy's pipes
+	reviveMu   sync.Mutex
+	revived    chan *agyProcess
+	initParams json.RawMessage // what the host initialized agy with
+	inflightMu sync.Mutex
+	inflight   map[string]hostRequest // host request id -> what agy still has to answer
+
+	// forkPoints: agy's session/fork takes a message to end at (rollback.go; under refl.mu).
+	forkPointsKnown, forkPoints bool
 	// refl: danger reflection through agy's session/fork (fork_reflection.go).
 	refl reflectionState
 	// inbox: the host's inbox taken mid-turn and steered into agy's running turn (inbox_steer.go).
@@ -99,7 +93,14 @@ type Relay struct {
 }
 
 func New(out io.Writer, brainRoots []string) *Relay {
-	r := &Relay{out: out, roots: brainRoots, watching: map[string]bool{}, claimed: map[string]bool{}, tracks: map[string]*taskTrack{}}
+	r := &Relay{
+		out: out, roots: brainRoots,
+		subagents: map[string]*subagentStream{}, claimed: map[string]bool{}, failures: map[string]string{},
+		tracks:   map[string]*taskTrack{},
+		revived:  make(chan *agyProcess, 2),
+		inflight: map[string]hostRequest{},
+	}
+	r.conv.init()
 	r.refl.init()
 	r.inbox.init()
 	return r
@@ -120,7 +121,9 @@ func (r *Relay) Pump(ctx context.Context, agyOut io.Reader) {
 	}
 }
 
+// write sends the host a line, with the session ids it knows.
 func (r *Relay) write(line []byte) {
+	line = r.conv.translateIDs(line, false)
 	r.outMu.Lock()
 	defer r.outMu.Unlock()
 	_, _ = r.out.Write(line)
@@ -131,31 +134,40 @@ func (r *Relay) forward(ctx context.Context, line []byte) {
 	if handled, rewritten := r.interceptAgyLine(line); handled {
 		return
 	} else if rewritten != nil {
-		r.write(rewritten)
-		return
+		line = rewritten
 	}
 	// The inbox (inbox_steer.go): agy's answer to the host's prompt may wait; a question or permission request of agy's
 	// blocks steering until the host answers it.
-	if r.holdPromptReply(line) {
+	if !bytes.Contains(line, []byte(`"method"`)) {
+		r.noteReply(line)
+		if !r.holdPromptReply(line) {
+			r.write(line)
+		}
 		return
 	}
+	if r.refuseWhileCompacting(line) {
+		return
+	}
+	line = nameAskedCall(line)
 	r.noteAgyAsk(line)
-	trimmed := bytes.TrimSpace(line)
-	if !bytes.Contains(trimmed, []byte(`"session/update"`)) || !bytes.Contains(trimmed, []byte(`"toolCallId"`)) {
+	if !bytes.Contains(line, []byte(`"session/update"`)) {
 		r.write(line)
 		return
 	}
-	var msg map[string]any
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if dec.Decode(&msg) != nil || msg["method"] != acp.MethodSessionUpdate {
+	if !bytes.Contains(line, []byte(`"toolCallId"`)) {
+		if r.noteUpdate(line) {
+			r.write(line)
+		}
+		return
+	}
+	msg, ok := decodeMessage(line)
+	if !ok || msg["method"] != acp.MethodSessionUpdate {
 		r.write(line)
 		return
 	}
 	params, _ := msg["params"].(map[string]any)
 	update, _ := params["update"].(map[string]any)
 	kind, _ := update["sessionUpdate"].(string)
-	name, _ := update["name"].(string)
 	if kind != "tool_call" && kind != "tool_call_update" {
 		r.write(line)
 		return
@@ -163,33 +175,35 @@ func (r *Relay) forward(ctx context.Context, line []byte) {
 	// A sub-agent's call shown on its caller's session (agy does this for one waiting for approval): its mirror
 	// already has it from the transcript; the approval itself (session/request_permission) stays with the caller.
 	sessionID, _ := params["sessionId"].(string)
-	if toolCallID, _ := update["toolCallId"].(string); isSubagentCallID(toolCallID, sessionID) {
+	toolCallID, _ := update["toolCallId"].(string)
+	if isSubagentCallID(toolCallID, sessionID) {
 		return
 	}
-	if isToolEnd(kind, update["status"]) {
+	if c := r.conv.get(sessionID); c != nil {
+		if kind == "tool_call" {
+			r.catchUp(c)
+		}
+		if c.isCompacting() {
+			return
+		}
+	} else if r.conv.isRetired(sessionID) {
+		return
+	}
+	ended := isToolEnd(kind, update["status"])
+	r.refl.noteCall(sessionID, toolCallID, ended)
+	if ended {
 		defer r.toolEnded(sessionID) // after the line went out: the host sees the call end before what follows it
 	}
+	nameMCPCall(update)
+	name, _ := update["name"].(string)
 	if strings.TrimSpace(name) == "" {
 		r.write(line)
 		return
 	}
-	meta, _ := update["_meta"].(map[string]any)
-	if meta == nil {
-		meta = map[string]any{}
-	}
-	if _, has := meta["toolName"]; !has {
-		meta["toolName"] = name
-		update["_meta"] = meta
-	}
-	out, err := json.Marshal(msg)
-	if err != nil {
-		r.write(line)
-		return
-	}
-	r.write(append(out, '\n'))
+	nameTool(update)
+	r.write(encodeMessage(msg, line))
 
 	if name == "invoke_subagent" && update["status"] == "completed" {
-		toolCallID, _ := update["toolCallId"].(string)
 		prompt := ""
 		for _, k := range []string{"rawInput", "args"} {
 			if in, ok := update[k].(map[string]any); ok {
@@ -203,6 +217,55 @@ func (r *Relay) forward(ctx context.Context, line []byte) {
 	}
 }
 
+// noteUpdate takes what the relay needs from an update that is no tool call. false: it is not for the host.
+func (r *Relay) noteUpdate(line []byte) bool {
+	var msg struct {
+		Params struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				Kind      string `json:"sessionUpdate"`
+				MessageID string `json:"messageId"`
+				Content   struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				Used     uint64 `json:"used"`
+				Commands []struct {
+					Name string `json:"name"`
+				} `json:"availableCommands"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &msg) != nil {
+		return true
+	}
+	u := msg.Params.Update
+	c := r.conv.get(msg.Params.SessionID)
+	if c == nil {
+		return !r.conv.isRetired(msg.Params.SessionID)
+	}
+	switch u.Kind {
+	case "available_commands_update":
+		can := false
+		for _, cmd := range u.Commands {
+			can = can || cmd.Name == "compact"
+		}
+		c.mu.Lock()
+		c.canCompact = can
+		c.mu.Unlock()
+		return true
+	case "agent_message_chunk", "agent_thought_chunk":
+		if step, ok := messageStep(u.MessageID); ok && c.isNewStep(step) {
+			r.catchUp(c)
+			c.noteStep(step)
+		}
+		return !c.collectReply(u.Kind, u.Content.Text)
+	case "usage_update":
+		r.catchUp(c)
+		return c.noteUsage(u.Used) && !c.isCompacting()
+	}
+	return true
+}
+
 // subAgentCallRe: agy names a sub-agent's call "<its conversation id>:<call id>" when it shows it on the caller's
 // session (checked with agy 1.5.x in approval mode: "e7093314-b7cc-45c2-8b41-3b0457d68911:call_5").
 var subAgentCallRe = regexp.MustCompile(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}):`)
@@ -210,20 +273,6 @@ var subAgentCallRe = regexp.MustCompile(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-f
 func isSubagentCallID(toolCallID, sessionID string) bool {
 	m := subAgentCallRe.FindStringSubmatch(strings.TrimSpace(toolCallID))
 	return m != nil && !strings.EqualFold(m[1], strings.TrimSpace(sessionID))
-}
-
-func (r *Relay) startWatch(ctx context.Context, sessionID, toolCallID, prompt string) {
-	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(toolCallID) == "" || strings.TrimSpace(prompt) == "" {
-		return
-	}
-	r.mu.Lock()
-	if r.watching[toolCallID] {
-		r.mu.Unlock()
-		return
-	}
-	r.watching[toolCallID] = true
-	r.mu.Unlock()
-	go r.watchSubagent(ctx, sessionID, toolCallID, prompt)
 }
 
 // emitUpdate sends one session/update of the caller's session (a sub-agent's, tagged with its dispatch).

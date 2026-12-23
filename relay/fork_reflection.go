@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"vantaloom.dev/plugins/acp-antigravity/transcript"
 	"vantaloom.dev/sdk/go/acp"
 )
 
@@ -33,13 +34,6 @@ const (
 	forkCleanupTimeout = 5 * time.Second
 )
 
-// agySessionInfo is what the relay keeps of a conversation agy runs: where, with which MCP servers, in which modes.
-type agySessionInfo struct {
-	cwd        string
-	mcpServers json.RawMessage
-	modes      []string
-}
-
 // forkCollector gathers one reflection fork's output.
 type forkCollector struct {
 	mu        sync.Mutex
@@ -55,17 +49,23 @@ type reflectionState struct {
 	mu           sync.Mutex
 	forkCap      bool
 	closeCap     bool
+	resumeCap    bool
 	initIDs      map[string]bool               // host initialize request ids
 	pendingNew   map[string]json.RawMessage    // host session/new | session/load request id -> params
-	sessions     map[string]*agySessionInfo    // agy session id -> info
 	permRequests map[string][2]string          // agy permission request id -> {session, toolCallId}
 	waiting      map[string]map[string]bool    // session -> tool calls waiting for the host's permission answer
-	injected     map[string]chan injectedReply // relay request id -> waiter
+	open         map[string]map[string]bool    // session -> tool calls that have started and not ended
+	injected     map[string]injectedCall       // relay request id -> waiter
 	forks        map[string]*forkCollector     // fork session id -> collector
 	busy         map[string]bool               // sessions with a reflection running
 	leftovers    []string                      // fork files agy still held
 	cancels      map[string]context.CancelFunc // session -> its running reflection
 	seq          atomic.Uint64
+}
+
+type injectedCall struct {
+	ch   chan injectedReply
+	then func(injectedReply) // run before agy's next line is read
 }
 
 type injectedReply struct {
@@ -77,10 +77,10 @@ type injectedReply struct {
 func (st *reflectionState) init() {
 	st.initIDs = map[string]bool{}
 	st.pendingNew = map[string]json.RawMessage{}
-	st.sessions = map[string]*agySessionInfo{}
+	st.open = map[string]map[string]bool{}
 	st.permRequests = map[string][2]string{}
 	st.waiting = map[string]map[string]bool{}
-	st.injected = map[string]chan injectedReply{}
+	st.injected = map[string]injectedCall{}
 	st.forks = map[string]*forkCollector{}
 	st.busy = map[string]bool{}
 	st.cancels = map[string]context.CancelFunc{}
@@ -154,7 +154,7 @@ func (r *Relay) interceptAgyLine(line []byte) (handled bool, out []byte) {
 	key := idKey(f.ID)
 	if f.Method == "" && key != "" {
 		st.mu.Lock()
-		ch, injected := st.injected[key]
+		call, injected := st.injected[key]
 		if injected {
 			delete(st.injected, key)
 		}
@@ -165,10 +165,14 @@ func (r *Relay) interceptAgyLine(line []byte) (handled bool, out []byte) {
 		st.mu.Unlock()
 		switch {
 		case injected:
-			ch <- injectedReply{result: f.Result, err: f.Error, at: r.agyLines.Load()}
+			rep := injectedReply{result: f.Result, err: f.Error, at: r.agyLines.Load()}
+			if call.then != nil && f.Error == nil {
+				call.then(rep)
+			}
+			call.ch <- rep
 			return true, nil
 		case isInit && f.Error == nil:
-			return false, r.withReflectionCaps(line, f.Result)
+			return false, r.withRelayCaps(line, f.Result)
 		case isNew && f.Error == nil:
 			r.noteSession(newParams, f.Result)
 		}
@@ -216,9 +220,10 @@ func paramSessionID(raw json.RawMessage) string {
 	return strings.TrimSpace(p.SessionID)
 }
 
-// withReflectionCaps notes agy's fork / close capabilities and, when it can fork, advertises the reflection (with
-// the 「裁决」 tool written into the question: the fork keeps the conversation's tool list).
-func (r *Relay) withReflectionCaps(line []byte, result json.RawMessage) []byte {
+// withRelayCaps notes agy's session capabilities and, when it can fork, advertises what the relay does with forks: the
+// rollback (rollback.go) and the reflection (with the 「裁决」 tool written into the question: the fork keeps the
+// conversation's tool list).
+func (r *Relay) withRelayCaps(line []byte, result json.RawMessage) []byte {
 	var res map[string]any
 	dec := json.NewDecoder(bytes.NewReader(result))
 	dec.UseNumber()
@@ -232,12 +237,14 @@ func (r *Relay) withReflectionCaps(line []byte, result json.RawMessage) []byte {
 	sc, _ := caps["sessionCapabilities"].(map[string]any)
 	_, canFork := sc["fork"]
 	_, canClose := sc["close"]
+	_, canResume := sc["resume"]
 	r.refl.mu.Lock()
-	r.refl.forkCap, r.refl.closeCap = canFork, canClose
+	r.refl.forkCap, r.refl.closeCap, r.refl.resumeCap = canFork, canClose, canResume
 	r.refl.mu.Unlock()
 	if !canFork {
 		return nil
 	}
+	sc["rollback"] = map[string]any{}
 	meta, _ := caps["_meta"].(map[string]any)
 	caps["_meta"] = acp.DangerReflectionCaps(meta, true)
 	if legacy, ok := res["capabilities"].(map[string]any); ok {
@@ -256,38 +263,6 @@ func (r *Relay) withReflectionCaps(line []byte, result json.RawMessage) []byte {
 		return nil
 	}
 	return append(raw, '\n')
-}
-
-// noteSession keeps a conversation's folder, MCP servers and agy's modes.
-func (r *Relay) noteSession(params, result json.RawMessage) {
-	var p struct {
-		SessionID  string          `json:"sessionId"`
-		Cwd        string          `json:"cwd"`
-		McpServers json.RawMessage `json:"mcpServers"`
-	}
-	_ = json.Unmarshal(params, &p)
-	var res struct {
-		SessionID string `json:"sessionId"`
-		Modes     struct {
-			AvailableModes []struct {
-				ID string `json:"id"`
-			} `json:"availableModes"`
-		} `json:"modes"`
-	}
-	_ = json.Unmarshal(result, &res)
-	id := firstNonEmpty(res.SessionID, p.SessionID)
-	if id == "" {
-		return
-	}
-	info := &agySessionInfo{cwd: p.Cwd, mcpServers: p.McpServers}
-	for _, m := range res.Modes.AvailableModes {
-		if strings.TrimSpace(m.ID) != "" {
-			info.modes = append(info.modes, strings.TrimSpace(m.ID))
-		}
-	}
-	r.refl.mu.Lock()
-	r.refl.sessions[id] = info
-	r.refl.mu.Unlock()
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -351,6 +326,14 @@ func (fc *forkCollector) note(params json.RawMessage) {
 		fc.toolSeen[u.ToolCallID] = true
 		name, _ := u.Meta["toolName"].(string)
 		name = firstNonEmpty(name, u.Name, u.Title)
+		if name == transcript.MCPCallTool {
+			var input map[string]any
+			_ = json.Unmarshal(u.RawInput, &input)
+			if tool, toolArgs, ok := transcript.MCPCall(input); ok {
+				name = tool
+				u.RawInput, _ = json.Marshal(toolArgs)
+			}
+		}
 		args := strings.TrimSpace(string(u.RawInput))
 		if args == "" || args == "null" {
 			args = "{}"

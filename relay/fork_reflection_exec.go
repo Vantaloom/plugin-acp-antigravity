@@ -59,6 +59,12 @@ func (r *Relay) callAgy(ctx context.Context, method string, params any, out any)
 
 // callAgyReply is callAgy returning agy's whole answer (its result and where it came on agy's output).
 func (r *Relay) callAgyReply(ctx context.Context, method string, params any) (injectedReply, error) {
+	return r.callAgyThen(ctx, method, params, nil)
+}
+
+// callAgyThen is callAgyReply with something to do before agy's next line is read: what agy sends about a session it
+// just opened comes right behind the answer.
+func (r *Relay) callAgyThen(ctx context.Context, method string, params any, then func(injectedReply)) (injectedReply, error) {
 	id := fmt.Sprintf("%s%d", relayIDPrefix, r.refl.seq.Add(1))
 	ch := make(chan injectedReply, 1)
 	forget := func() {
@@ -67,7 +73,7 @@ func (r *Relay) callAgyReply(ctx context.Context, method string, params any) (in
 		r.refl.mu.Unlock()
 	}
 	r.refl.mu.Lock()
-	r.refl.injected[`"`+id+`"`] = ch
+	r.refl.injected[`"`+id+`"`] = injectedCall{ch: ch, then: then}
 	r.refl.mu.Unlock()
 	raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err != nil {
@@ -93,18 +99,18 @@ func (r *Relay) callAgyReply(ctx context.Context, method string, params any) (in
 // reflect answers one `_vantaloom/danger_reflection/ask`.
 func (r *Relay) reflect(ctx context.Context, p acp.DangerReflectionParams) acp.DangerReflectionResult {
 	st := &r.refl
-	st.mu.Lock()
-	info := st.sessions[p.SessionID]
-	canFork, canClose := st.forkCap, st.closeCap
 	toolCallID := strings.TrimSpace(p.ToolCallID)
 	ready := false
-	if toolCallID == "" {
-		ready = len(st.waiting[p.SessionID]) == 0
-	} else {
-		ready = st.waiting[p.SessionID][toolCallID]
+	st.mu.Lock()
+	canFork, canClose := st.forkCap, st.closeCap
+	st.mu.Unlock()
+	info := r.conv.get(p.SessionID)
+	if canFork && info != nil {
+		ready = r.awaitCall(ctx, p.SessionID, toolCallID)
 	}
+	st.mu.Lock()
 	busy := st.busy[p.SessionID]
-	if info != nil && canFork && ready && !busy {
+	if ready && !busy {
 		st.busy[p.SessionID] = true
 	}
 	st.mu.Unlock()
@@ -114,7 +120,7 @@ func (r *Relay) reflect(ctx context.Context, p acp.DangerReflectionParams) acp.D
 	case info == nil:
 		return acp.DangerReflectionResult{Unsupported: "unknown session"}
 	case !ready:
-		return acp.DangerReflectionResult{Unsupported: "这条调用此刻没有在等待执行"}
+		return acp.DangerReflectionResult{Unsupported: notOpenReason(toolCallID)}
 	case busy:
 		return acp.DangerReflectionResult{Error: "这个会话里已有一次反思在进行"}
 	}
@@ -134,23 +140,15 @@ func (r *Relay) reflect(ctx context.Context, p acp.DangerReflectionParams) acp.D
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	forkParams := map[string]any{"sessionId": p.SessionID, "cwd": info.cwd}
-	if len(info.mcpServers) > 0 {
-		forkParams["mcpServers"] = info.mcpServers
-	} else {
-		forkParams["mcpServers"] = []any{}
-	}
-	var forked struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := r.callAgy(rctx, "session/fork", forkParams, &forked); err != nil || strings.TrimSpace(forked.SessionID) == "" {
+	var forkID string
+	var fc *forkCollector
+	if _, err := r.callAgyThen(rctx, acp.MethodSessionFork, info.openParams(p.SessionID), func(rep injectedReply) {
+		if forkID = repliedSession(rep); forkID != "" {
+			fc = r.collectFork(forkID)
+		}
+	}); err != nil || forkID == "" {
 		return failure(ctx, rctx, timeout, "fork the conversation in agy", err)
 	}
-	forkID := strings.TrimSpace(forked.SessionID)
-	fc := &forkCollector{toolSeen: map[string]bool{}, stop: make(chan struct{})}
-	st.mu.Lock()
-	st.forks[forkID] = fc
-	st.mu.Unlock()
 	defer r.discardFork(forkID, canClose)
 
 	if err := r.callAgy(rctx, acp.MethodSessionSetMode, map[string]any{"sessionId": forkID, "modeId": mode}, nil); err != nil {
@@ -204,6 +202,15 @@ func failure(ctx, rctx context.Context, timeout time.Duration, what string, err 
 		return acp.DangerReflectionResult{Error: what + ": agy returned no session"}
 	}
 	return acp.DangerReflectionResult{Error: what + ": " + err.Error()}
+}
+
+// collectFork keeps what the fork says from the host.
+func (r *Relay) collectFork(forkID string) *forkCollector {
+	fc := &forkCollector{toolSeen: map[string]bool{}, stop: make(chan struct{})}
+	r.refl.mu.Lock()
+	r.refl.forks[forkID] = fc
+	r.refl.mu.Unlock()
+	return fc
 }
 
 // discardFork stops tracking the fork, closes it in agy when agy offers that, and deletes its files.
@@ -287,6 +294,19 @@ func (r *Relay) answerReflection(id json.RawMessage, params json.RawMessage) {
 	}
 	raw, err := json.Marshal(reply)
 	if err == nil {
+		r.write(append(raw, '\n'))
+	}
+}
+
+// replyHost answers a request of the host's that agy does not get.
+func (r *Relay) replyHost(id json.RawMessage, result any, rpcErr *acp.RPCError) {
+	reply := map[string]any{"jsonrpc": "2.0", "id": id}
+	if rpcErr != nil {
+		reply["error"] = rpcErr
+	} else {
+		reply["result"] = result
+	}
+	if raw, err := json.Marshal(reply); err == nil {
 		r.write(append(raw, '\n'))
 	}
 }

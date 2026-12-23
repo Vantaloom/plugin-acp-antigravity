@@ -134,6 +134,22 @@ func (r *Relay) noteAgyAsk(line []byte) {
 	}
 }
 
+// stopTurns: agy is gone. Nothing more is handed to the turns that ran, and those without an answer are over.
+func (ip *inboxPull) stopTurns() {
+	ip.mu.Lock()
+	defer ip.mu.Unlock()
+	for id, t := range ip.byPrompt {
+		t.cancelled = true
+		if t.held == nil {
+			delete(ip.byPrompt, id)
+			if ip.turns[t.sessionID] == t {
+				delete(ip.turns, t.sessionID)
+			}
+		}
+	}
+	ip.asks = map[string]string{}
+}
+
 func (ip *inboxPull) askingLocked(sessionID string) bool {
 	for _, sid := range ip.asks {
 		if sid == sessionID {

@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"vantaloom.dev/plugins/acp-antigravity/transcript"
@@ -31,76 +33,126 @@ const (
 	pollInterval = 300 * time.Millisecond
 )
 
-func (r *Relay) watchSubagent(ctx context.Context, sessionID, toolCallID, prompt string) {
-	path := r.findSubagentTranscript(ctx, sessionID, prompt)
-	if path == "" {
-		return // not found in time: the dispatch row stays a plain row
+// startWatch follows the sub-agent a dispatch started.
+func (r *Relay) startWatch(ctx context.Context, sessionID, toolCallID, prompt string) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(toolCallID) == "" || strings.TrimSpace(prompt) == "" {
+		return
 	}
-	r.tailSubagent(ctx, sessionID, toolCallID, path)
+	r.mu.Lock()
+	if r.subagents[toolCallID] != nil {
+		r.mu.Unlock()
+		return
+	}
+	st := &subagentStream{r: r, sessionID: sessionID, toolCallID: toolCallID, prompt: strings.TrimSpace(prompt), rejected: map[string]bool{}}
+	r.subagents[toolCallID] = st
+	r.mu.Unlock()
+	go func() {
+		deadline := time.Now().Add(findTimeout)
+		for st.poll() || time.Now().Before(deadline) { // not found in time: the dispatch row stays a plain row
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pollInterval):
+			}
+		}
+	}()
+}
+
+// finishSubagents brings the session's sub-agents up to date before its turn ends. agy ends a turn only when its
+// sub-agents are done; it stops them with a turn the user stopped, and they go with agy itself.
+func (r *Relay) finishSubagents(sessionID string, stopped bool) {
+	r.mu.Lock()
+	var mine []*subagentStream
+	for _, st := range r.subagents {
+		if st.sessionID == sessionID {
+			mine = append(mine, st)
+		}
+	}
+	r.mu.Unlock()
+	for _, st := range mine {
+		if st.poll() && stopped {
+			st.mu.Lock()
+			st.end("stopped")
+			st.mu.Unlock()
+		}
+	}
+}
+
+// subagentFailedRe: agy tells the caller when a sub-agent's model request failed for good. The sub-agent's own
+// transcript just stops.
+var subagentFailedRe = regexp.MustCompile(`(?s)subagent .* with id "([0-9a-fA-F-]{36})" encountered an error and has either stopped or failed to start execution: (.*?)\s*</SYSTEM_MESSAGE>`)
+
+func (r *Relay) noteSubagentFailure(message string) {
+	m := subagentFailedRe.FindStringSubmatch(message)
+	if m == nil {
+		return
+	}
+	r.mu.Lock()
+	r.failures[m[1]] = m[2]
+	r.mu.Unlock()
+}
+
+func (r *Relay) takeSubagentFailure(subID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reason := r.failures[subID]
+	delete(r.failures, subID)
+	return reason
 }
 
 func transcriptPath(root, convID string) string {
 	return filepath.Join(root, convID, ".system_generated", "logs", "transcript.jsonl")
 }
 
-// findSubagentTranscript waits for the transcript whose first step is this task sent by this caller.
-func (r *Relay) findSubagentTranscript(ctx context.Context, sessionID, prompt string) string {
-	prompt = strings.TrimSpace(prompt)
-	rejected := map[string]bool{}
-	deadline := time.Now().Add(findTimeout)
-	for time.Now().Before(deadline) {
-		for _, root := range r.roots {
-			if st, err := os.Stat(filepath.Join(root, sessionID)); err != nil || !st.IsDir() {
-				continue // not where the caller lives
+// find looks for the transcript whose first step is this task sent by this caller.
+func (st *subagentStream) find() string {
+	r := st.r
+	for _, root := range r.roots {
+		if fi, err := os.Stat(filepath.Join(root, st.sessionID)); err != nil || !fi.IsDir() {
+			continue // not where the caller lives
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		// Newest first: the sub-agent was just created.
+		type cand struct {
+			id  string
+			mod time.Time
+		}
+		var cands []cand
+		for _, e := range entries {
+			id := e.Name()
+			if !e.IsDir() || id == st.sessionID || st.rejected[root+"|"+id] {
+				continue
 			}
-			entries, err := os.ReadDir(root)
+			fi, err := os.Stat(transcriptPath(root, id))
 			if err != nil {
 				continue
 			}
-			// Newest first: the sub-agent was just created.
-			type cand struct {
-				id  string
-				mod time.Time
-			}
-			var cands []cand
-			for _, e := range entries {
-				id := e.Name()
-				if !e.IsDir() || id == sessionID || rejected[root+"|"+id] {
-					continue
-				}
-				st, err := os.Stat(transcriptPath(root, id))
-				if err != nil {
-					continue
-				}
-				cands = append(cands, cand{id, st.ModTime()})
-			}
-			sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
-			for _, c := range cands {
-				first, complete := firstLine(transcriptPath(root, c.id))
-				if !complete {
-					continue // being written: look again next time
-				}
-				var row transcript.LogRow
-				if json.Unmarshal(first, &row) != nil || row.Type != "SYSTEM_MESSAGE" ||
-					!strings.Contains(row.Content, "sender="+sessionID) || !strings.Contains(row.Content, "content="+prompt) {
-					rejected[root+"|"+c.id] = true
-					continue
-				}
-				r.mu.Lock()
-				taken := r.claimed[c.id]
-				if !taken {
-					r.claimed[c.id] = true
-				}
-				r.mu.Unlock()
-				if !taken {
-					return transcriptPath(root, c.id)
-				}
-			}
+			cands = append(cands, cand{id, fi.ModTime()})
 		}
-		select {
-		case <-ctx.Done():
-			return ""
-		case <-time.After(pollInterval):
+		sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
+		for _, c := range cands {
+			first, complete := firstLine(transcriptPath(root, c.id))
+			if !complete {
+				continue // being written: look again next time
+			}
+			var row transcript.LogRow
+			if json.Unmarshal(first, &row) == nil {
+				row = wholeRow(transcriptPath(root, c.id), row) // a long task is shortened in this file
+			}
+			if row.Type != "SYSTEM_MESSAGE" || !strings.Contains(row.Content, "sender="+st.sessionID) || !strings.Contains(row.Content, "content="+st.prompt) {
+				st.rejected[root+"|"+c.id] = true
+				continue
+			}
+			r.mu.Lock()
+			taken := r.claimed[c.id]
+			r.claimed[c.id] = true
+			r.mu.Unlock()
+			if !taken {
+				return transcriptPath(root, c.id)
+			}
 		}
 	}
 	return ""
@@ -125,51 +177,51 @@ type subagentStream struct {
 	r          *Relay
 	sessionID  string
 	toolCallID string
-	subID      string
-	pending    []string // calls waiting for their result step, in order
-	lastReply  bool     // the last thing sent was reply text (the next reply starts a new paragraph)
-	ended      bool
+	prompt     string
+
+	mu        sync.Mutex
+	rejected  map[string]bool // transcripts that are not this sub-agent's
+	path      string          // "" until found
+	offset    int64
+	subID     string
+	pending   []string // calls waiting for their result step, in order
+	lastReply bool     // the last thing sent was reply text (the next reply starts a new paragraph)
+	ended     bool
 }
 
-func (r *Relay) tailSubagent(ctx context.Context, sessionID, toolCallID, path string) {
-	st := &subagentStream{
-		r: r, sessionID: sessionID, toolCallID: toolCallID,
-		subID: filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path)))),
-	}
-	var offset int64
-	for {
-		rows, next := readNewRows(path, offset)
-		offset = next
-		if len(rows) > 0 {
-			for _, row := range rows {
-				st.step(row)
-			}
-			switch last := rows[len(rows)-1]; {
-			case strings.EqualFold(strings.TrimSpace(last.Status), "CANCELED"):
-				st.end("stopped") // killed (manage_subagents) or its call cancelled: nothing follows
-			case last.Type == "PLANNER_RESPONSE" && len(last.ToolCalls) == 0 && len(st.pending) == 0:
-				st.end("completed")
-			}
+// poll passes on what the sub-agent did since the last time. false: its transcript is not there yet.
+func (st *subagentStream) poll() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.path == "" {
+		if st.path = st.find(); st.path == "" {
+			return false
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(pollInterval):
+		st.subID = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(st.path))))
+	}
+	rows, next := readNewRows(st.path, st.offset)
+	st.offset = next
+	for _, row := range rows {
+		st.step(row)
+	}
+	if len(rows) > 0 {
+		switch last := rows[len(rows)-1]; {
+		case strings.EqualFold(strings.TrimSpace(last.Status), "CANCELED"):
+			st.end("stopped") // killed (manage_subagents) or its call cancelled: nothing follows
+		case last.Type == "PLANNER_RESPONSE" && len(last.ToolCalls) == 0 && len(st.pending) == 0:
+			st.end("completed")
 		}
 	}
+	if reason := st.r.takeSubagentFailure(st.subID); reason != "" {
+		st.say(reason)
+		st.end("failed")
+	}
+	return true
 }
 
 // readNewRows reads the complete lines after offset.
 func readNewRows(path string, offset int64) ([]transcript.LogRow, int64) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, offset
-	}
-	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, offset
-	}
-	data, err := io.ReadAll(f)
+	data, err := readTail(path, offset)
 	if err != nil {
 		return nil, offset
 	}
@@ -187,6 +239,18 @@ func readNewRows(path string, offset int64) ([]transcript.LogRow, int64) {
 	return rows, offset + int64(cut) + 1
 }
 
+func readTail(path string, offset int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
+
 func (st *subagentStream) meta(extra map[string]any) map[string]any {
 	m := map[string]any{acp.MetaParentToolCallID: st.toolCallID}
 	for k, v := range extra {
@@ -200,8 +264,11 @@ func (st *subagentStream) step(row transcript.LogRow) {
 	case "SYSTEM_MESSAGE", "USER_INPUT":
 		// The task (the mirror shows it as the sub-agent's prompt) or a later message from the caller.
 		return
+	case "CHECKPOINT":
+		return // it compacted its own conversation and goes on
 	case "PLANNER_RESPONSE":
 		st.ended = false
+		row = wholeRow(st.path, row)
 		if th := strings.TrimSpace(row.Thinking); th != "" {
 			st.r.emitUpdate(st.sessionID, map[string]any{
 				"sessionUpdate": "agent_thought_chunk",
@@ -209,29 +276,27 @@ func (st *subagentStream) step(row transcript.LogRow) {
 				"_meta":         st.meta(nil),
 			})
 		}
-		if reply := strings.TrimSpace(row.Content); reply != "" {
-			if st.lastReply {
-				reply = "\n\n" + reply
-			}
-			st.r.emitUpdate(st.sessionID, map[string]any{
-				"sessionUpdate": "agent_message_chunk",
-				"content":       map[string]any{"type": "text", "text": reply},
-				"_meta":         st.meta(nil),
-			})
-			st.lastReply = true
+		st.say(row.Content)
+		if used := row.InputTokens + row.CacheReadTokens + row.OutputTokens; used > 0 {
+			st.r.emitUpdate(st.sessionID, map[string]any{"sessionUpdate": "usage_update", "used": used, "_meta": st.meta(nil)})
 		}
 		for i, tc := range row.ToolCalls {
 			id := fmt.Sprintf("%s-%d-%d", st.subID, row.StepIndex, i)
 			st.pending = append(st.pending, id)
 			st.lastReply = false
+			name, input := tc.Name, transcript.DecodeToolArgs(tc.Args)
+			if tool, args, ok := transcript.MCPCall(input); ok && name == transcript.MCPCallTool {
+				name, input = tool, args
+			}
+			st.r.refl.noteCall(st.sessionID, id, false)
 			st.r.emitUpdate(st.sessionID, map[string]any{
 				"sessionUpdate": "tool_call",
 				"toolCallId":    id,
-				"title":         tc.Name,
+				"title":         name,
 				"kind":          "other",
 				"status":        "in_progress",
-				"rawInput":      transcript.DecodeToolArgs(tc.Args),
-				"_meta":         st.meta(map[string]any{"toolName": tc.Name}),
+				"rawInput":      input,
+				"_meta":         st.meta(map[string]any{"toolName": name}),
 			})
 		}
 	default:
@@ -241,6 +306,7 @@ func (st *subagentStream) step(row transcript.LogRow) {
 		}
 		id := st.pending[0]
 		st.pending = st.pending[1:]
+		st.r.refl.noteCall(st.sessionID, id, true)
 		status := "completed"
 		if s := strings.ToUpper(strings.TrimSpace(row.Status)); s != "" && s != "DONE" {
 			status = "failed"
@@ -255,6 +321,23 @@ func (st *subagentStream) step(row transcript.LogRow) {
 	}
 }
 
+// say sends reply text.
+func (st *subagentStream) say(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if st.lastReply {
+		text = "\n\n" + text
+	}
+	st.r.emitUpdate(st.sessionID, map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"content":       map[string]any{"type": "text", "text": text},
+		"_meta":         st.meta(nil),
+	})
+	st.lastReply = true
+}
+
 // end tells the host the sub-agent is done (it is woken again by a later step).
 func (st *subagentStream) end(how string) {
 	if st.ended {
@@ -262,6 +345,9 @@ func (st *subagentStream) end(how string) {
 	}
 	st.ended = true
 	st.lastReply = false
+	for _, id := range st.pending {
+		st.r.refl.noteCall(st.sessionID, id, true)
+	}
 	st.pending = nil
 	st.r.emitUpdate(st.sessionID, map[string]any{
 		"sessionUpdate": "agent_message_chunk",
