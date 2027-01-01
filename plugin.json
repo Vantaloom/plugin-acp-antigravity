@@ -1,8 +1,8 @@
 {
   "id": "official.acp-antigravity",
   "name": "Google Antigravity",
-  "version": "1.0.4",
-  "api": "1.0",
+  "version": "1.0.5",
+  "api": "1.5",
   "publisher": "Vantaloom",
   "official": true,
   "category": "expert",
